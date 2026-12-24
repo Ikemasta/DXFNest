@@ -1,0 +1,272 @@
+Option Explicit On
+Option Strict On
+
+Imports System.Collections.Generic
+Imports System.Globalization
+Imports System.IO
+Imports System.Text
+Imports System.Windows.Forms
+Imports Inventor
+Imports File = System.IO.File
+Imports Path = System.IO.Path
+
+Sub Main()
+    Dim part = TryCast(ThisDoc.Document, PartDocument)
+    If part Is Nothing Then
+        MessageBox.Show("Run this rule from an IPT part. Import a STEP file as a multibody part first.", "Export 4 mm plates")
+        Return
+    End If
+
+    Dim partPath = part.FullFileName
+    If String.IsNullOrWhiteSpace(partPath) Then
+        MessageBox.Show("Save the IPT before exporting its DXFs.", "Export 4 mm plates")
+        Return
+    End If
+
+    Dim folder = Path.Combine(Path.GetDirectoryName(partPath), Path.GetFileNameWithoutExtension(partPath))
+    Try
+        Directory.CreateDirectory(folder)
+    Catch ex As IOException
+        MessageBox.Show("Could not create the export folder:" & vbCrLf & folder & vbCrLf & ex.Message, "Export 4 mm plates")
+        Return
+    Catch ex As UnauthorizedAccessException
+        MessageBox.Show("Could not create the export folder:" & vbCrLf & folder & vbCrLf & ex.Message, "Export 4 mm plates")
+        Return
+    End Try
+
+    Dim tg = ThisApplication.TransientGeometry
+    Dim brep = ThisApplication.TransientBRep
+    Dim report As New List(Of String) From {part.DisplayName, "Flat 4.00 mm plates (+/-0.05 mm)", ""}
+    Dim exported As Integer = 0
+    Dim index As Integer = 0
+    For Each body As SurfaceBody In part.ComponentDefinition.SurfaceBodies
+        index += 1
+        Dim label = $"Body {index}: {body.Name}"
+        Try
+            Dim reason As String = ""
+            Dim outline = PlateOutline(body, tg, brep, reason)
+            If outline Is Nothing Then
+                report.Add($"{label} - skipped: {reason}")
+                Continue For
+            End If
+            Dim stem = $"{SafeName(Path.GetFileNameWithoutExtension(part.DisplayName))}_{index:000}_{SafeName(body.Name)}"
+            Dim target = AvailablePath(folder, stem, ".dxf")
+            WriteDxf(target, outline)
+            exported += 1
+            report.Add($"{label} - {Path.GetFileName(target)}")
+        Catch ex As System.Runtime.InteropServices.COMException
+            report.Add($"{label} - Inventor geometry error: {ex.Message}")
+        Catch ex As InvalidDataException
+            report.Add($"{label} - invalid outline: {ex.Message}")
+        Catch ex As IOException
+            report.Add($"{label} - file error: {ex.Message}")
+        Catch ex As UnauthorizedAccessException
+            report.Add($"{label} - file error: {ex.Message}")
+        End Try
+    Next
+    If index = 0 Then report.Add("No solid bodies found. Surface-only geometry has no measurable thickness.")
+
+    Dim summary = $"Exported {exported} of {index} bodies to:" & vbCrLf & folder
+    Try
+        Dim target = AvailablePath(folder, "4mm-plate-export-report", ".txt")
+        Using writer As New StreamWriter(New FileStream(target, FileMode.CreateNew), Encoding.UTF8)
+            writer.WriteLine(summary)
+            For Each line In report
+                writer.WriteLine(line)
+            Next
+        End Using
+        MessageBox.Show(summary & vbCrLf & vbCrLf & "Details: " & Path.GetFileName(target), "Export 4 mm plates")
+    Catch ex As IOException
+        MessageBox.Show(summary & vbCrLf & "Could not write the report: " & ex.Message, "Export 4 mm plates")
+    Catch ex As UnauthorizedAccessException
+        MessageBox.Show(summary & vbCrLf & "Could not write the report: " & ex.Message, "Export 4 mm plates")
+    End Try
+End Sub
+
+' Inventor database lengths are in centimeters.
+Private Const Thickness As Double = 0.4
+Private Const ThicknessTolerance As Double = 0.005
+Private Const PlaneTolerance As Double = 0.00001
+Private Const AngularTolerance As Double = 0.000001
+Private Const StrokeTolerance As Double = 0.001
+Private Const JoinToleranceMm As Double = 0.001
+
+Private Function PlateOutline(body As SurfaceBody, tg As TransientGeometry, brep As TransientBRep,
+                              ByRef reason As String) As List(Of List(Of Point2d))
+    If Not body.IsSolid Then
+        reason = "not a solid"
+        Return Nothing
+    End If
+    If body.FaceShells.Count <> 1 Then
+        reason = "multiple shells; separate the plates into individual solid bodies"
+        Return Nothing
+    End If
+
+    Dim faces As New List(Of Face)
+    Dim planar As New List(Of Integer)
+    For Each face As Face In body.Faces
+        If face.SurfaceType = SurfaceTypeEnum.kPlaneSurface Then planar.Add(faces.Count)
+        faces.Add(face)
+    Next
+    Dim result As List(Of List(Of Point2d)) = Nothing
+    For i As Integer = 0 To planar.Count - 2
+        Dim a = faces(planar(i))
+        Dim planeA = DirectCast(a.Geometry, Plane)
+        Dim normal = planeA.Normal.AsVector()
+        Dim area = a.Evaluator.Area
+        For j As Integer = i + 1 To planar.Count - 1
+            Dim b = faces(planar(j))
+            Dim planeB = DirectCast(b.Geometry, Plane)
+            If normal.CrossProduct(planeB.Normal.AsVector()).Length > AngularTolerance Then Continue For
+            Dim offset = planeA.RootPoint.VectorTo(planeB.RootPoint).DotProduct(normal)
+            If Math.Abs(Math.Abs(offset) - Thickness) > ThicknessTolerance Then Continue For
+            If Math.Abs(b.Evaluator.Area - area) > area * 0.00001 Then Continue For
+            If Not HasStraightWalls(faces, planar(i), planar(j), normal) Then Continue For
+
+            ' Use an outward-facing coordinate frame and check that the whole solid fits the slab.
+            Dim zAxis = normal.Copy()
+            If offset > 0 Then zAxis.ScaleBy(-1)
+            Dim reference = If(Math.Abs(zAxis.X) < 0.9, tg.CreateVector(1, 0, 0), tg.CreateVector(0, 1, 0))
+            Dim xAxis = reference.CrossProduct(zAxis)
+            xAxis.Normalize()
+            Dim yAxis = zAxis.CrossProduct(xAxis)
+            Dim flatten = tg.CreateMatrix()
+            flatten.SetToAlignCoordinateSystems(planeA.RootPoint, xAxis, yAxis, zAxis,
+                tg.CreatePoint(0, 0, 0), tg.CreateVector(1, 0, 0), tg.CreateVector(0, 1, 0), tg.CreateVector(0, 0, 1))
+            Dim copy = brep.Copy(body)
+            brep.Transform(copy, flatten)
+            Dim bounds = copy.PreciseRangeBox
+            If Math.Abs(bounds.MaxPoint.Z) > PlaneTolerance OrElse
+                Math.Abs(bounds.MinPoint.Z + Math.Abs(offset)) > PlaneTolerance Then Continue For
+
+            If result IsNot Nothing Then
+                reason = "more than one direction qualifies as the plate thickness"
+                Return Nothing
+            End If
+            result = ProjectLoops(a, tg, flatten)
+        Next
+    Next
+    If result Is Nothing Then reason = "no unambiguous flat 4 mm profile with two planar sides and straight through-walls"
+    Return result
+End Function
+
+Private Function HasStraightWalls(faces As List(Of Face), aIndex As Integer, bIndex As Integer, normal As Vector) As Boolean
+    For i As Integer = 0 To faces.Count - 1
+        If i = aIndex OrElse i = bIndex Then Continue For
+        Dim side = faces(i)
+        Select Case side.SurfaceType
+            Case SurfaceTypeEnum.kPlaneSurface
+                If Math.Abs(normal.DotProduct(DirectCast(side.Geometry, Plane).Normal.AsVector())) > AngularTolerance Then Return False
+            Case SurfaceTypeEnum.kCylinderSurface
+                If normal.CrossProduct(DirectCast(side.Geometry, Cylinder).AxisVector.AsVector()).Length > AngularTolerance Then Return False
+            Case SurfaceTypeEnum.kEllipticalCylinderSurface
+                If normal.CrossProduct(DirectCast(side.Geometry, EllipticalCylinder).AxisVector.AsVector()).Length > AngularTolerance Then Return False
+            Case Else
+                Return False
+        End Select
+    Next
+    Return True
+End Function
+
+Private Function ProjectLoops(face As Face, tg As TransientGeometry, flatten As Matrix) As List(Of List(Of Point2d))
+    Dim loops As New List(Of List(Of Point2d))
+    For Each boundary As EdgeLoop In face.EdgeLoops
+        Dim uses = boundary.EdgeUses
+        If uses.Count = 0 Then Throw New InvalidDataException("Empty boundary.")
+        Dim segments As New List(Of List(Of Point2d))
+        Dim edgeUse As EdgeUse = uses.Item(1)
+        For i As Integer = 1 To uses.Count
+            Dim evaluator = edgeUse.Edge.Evaluator
+            Dim fromParam As Double, toParam As Double, count As Integer
+            Dim coordinates() As Double = New Double() {}
+            evaluator.GetParamExtents(fromParam, toParam)
+            evaluator.GetStrokes(fromParam, toParam, StrokeTolerance, count, coordinates)
+            If count < 2 Then Throw New InvalidDataException("An edge has fewer than two points.")
+            Dim points As New List(Of Point2d)(count)
+            For n As Integer = 0 To count - 1
+                Dim p = tg.CreatePoint(coordinates(3 * n), coordinates(3 * n + 1), coordinates(3 * n + 2))
+                p.TransformBy(flatten)
+                points.Add(tg.CreatePoint2d(p.X * 10, p.Y * 10))
+            Next
+            segments.Add(points)
+            If i < uses.Count Then edgeUse = edgeUse.Next
+        Next
+
+        Dim outline = JoinLoop(segments, False)
+        If outline Is Nothing Then outline = JoinLoop(segments, True)
+        If outline Is Nothing Then Throw New InvalidDataException("Boundary edges do not form a closed contour.")
+        loops.Add(outline)
+    Next
+    If loops.Count = 0 Then Throw New InvalidDataException("No boundary loops.")
+    Return loops
+End Function
+
+Private Function JoinLoop(segments As List(Of List(Of Point2d)), reverseFirst As Boolean) As List(Of Point2d)
+    Dim outline As New List(Of Point2d)
+    For i As Integer = 0 To segments.Count - 1
+        Dim points = segments(i)
+        Dim reverse = reverseFirst
+        If i > 0 Then
+            Dim tail = outline(outline.Count - 1)
+            reverse = tail.DistanceTo(points(0)) > JoinToleranceMm
+            If reverse AndAlso tail.DistanceTo(points(points.Count - 1)) > JoinToleranceMm Then Return Nothing
+        End If
+        For j As Integer = 0 To points.Count - 1
+            Dim p = points(If(reverse, points.Count - 1 - j, j))
+            If outline.Count = 0 OrElse outline(outline.Count - 1).DistanceTo(p) > JoinToleranceMm Then outline.Add(p)
+        Next
+    Next
+    If outline.Count < 4 OrElse outline(0).DistanceTo(outline(outline.Count - 1)) > JoinToleranceMm Then Return Nothing
+    outline.RemoveAt(outline.Count - 1)
+    Return outline
+End Function
+
+Private Sub WriteDxf(target As String, loops As List(Of List(Of Point2d)))
+    Dim minX As Double = Double.PositiveInfinity, minY As Double = Double.PositiveInfinity
+    For Each contour In loops
+        For Each p In contour
+            minX = Math.Min(minX, p.X)
+            minY = Math.Min(minY, p.Y)
+        Next
+    Next
+    Using writer As New StreamWriter(New FileStream(target, FileMode.CreateNew), Encoding.ASCII)
+        WritePairs(writer, 0, "SECTION", 2, "HEADER", 9, "$ACADVER", 1, "AC1015",
+            9, "$INSUNITS", 70, 4, 0, "ENDSEC", 0, "SECTION", 2, "ENTITIES")
+        Dim handle As Integer = &H10
+        For Each contour In loops
+            WritePairs(writer, 0, "LWPOLYLINE", 5, handle.ToString("X", CultureInfo.InvariantCulture),
+                100, "AcDbEntity", 8, "0", 100, "AcDbPolyline", 90, contour.Count, 70, 1)
+            handle += 1
+            For Each p In contour
+                WritePairs(writer, 10, (p.X - minX).ToString("0.######", CultureInfo.InvariantCulture),
+                    20, (p.Y - minY).ToString("0.######", CultureInfo.InvariantCulture))
+            Next
+        Next
+        WritePairs(writer, 0, "ENDSEC", 0, "EOF")
+    End Using
+End Sub
+
+Private Sub WritePairs(writer As StreamWriter, ParamArray values() As Object)
+    For Each value In values
+        writer.WriteLine(Convert.ToString(value, CultureInfo.InvariantCulture))
+    Next
+End Sub
+
+Private Function SafeName(name As String) As String
+    For Each c In Path.GetInvalidFileNameChars()
+        name = name.Replace(c, "_"c)
+    Next
+    name = name.Trim().TrimEnd("."c)
+    If name.Length > 60 Then name = name.Substring(0, 60)
+    Return If(name.Length = 0, "Unnamed", name)
+End Function
+
+Private Function AvailablePath(folder As String, stem As String, extension As String) As String
+    Dim target = Path.Combine(folder, stem & extension)
+    Dim suffix As Integer = 2
+    While File.Exists(target)
+        target = Path.Combine(folder, $"{stem}_{suffix}{extension}")
+        suffix += 1
+    End While
+    Return target
+End Function

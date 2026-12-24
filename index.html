@@ -1,0 +1,82 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>DXF Sheet Nester</title>
+  <link rel="stylesheet" href="style.css">
+  <script defer src="nesting.js"></script>
+  <script defer src="ruida.js"></script>
+  <script defer src="app.js"></script>
+</head>
+<body>
+  <header>
+    <span class="eyebrow">WORKSHOP TOOL</span>
+    <h1>DXF Sheet Nester</h1>
+    <p>Arrange flat DXF parts on a single sheet. Files stay on your computer.</p>
+  </header>
+  <main>
+    <aside>
+      <section class="panel">
+        <form id="settings">
+          <h2>1. Sheet settings</h2>
+          <div class="fields">
+            <label>Width <input id="width" type="number" min="0.01" max="100000" step="any" value="1000" required></label>
+            <label>Height <input id="height" type="number" min="0.01" max="100000" step="any" value="1000" required></label>
+            <label>Part gap <input id="gap" type="number" min="0" max="100000" step="any" value="3" required></label>
+            <label>Top/right inset <input id="inset" type="number" min="0" max="100000" step="any" value="0" required></label>
+          </div>
+          <p class="hint">Use the machine workspace dimensions in mm. Parts align to its top-right, minus the inset.</p>
+          <button id="run" type="submit" disabled>Nest parts</button>
+        </form>
+      </section>
+      <section class="panel">
+        <div class="section-heading">
+          <h2>2. Parts</h2>
+          <div class="panel-actions">
+            <label class="import">Add DXF files <input id="files" type="file" accept=".dxf" multiple></label>
+            <button id="clear-files" class="secondary" type="button" disabled>Clear all files</button>
+          </div>
+        </div>
+        <p class="hint" id="part-hint">One part per DXF. Unitless drawings are assumed to be in mm.</p>
+        <ul id="errors" class="errors" aria-live="polite" hidden></ul>
+        <ul id="parts" class="parts"></ul>
+      </section>
+      <section class="panel" id="rd-settings">
+        <h2>3. Ruida cut settings</h2>
+        <div class="fields">
+          <label>Speed (mm/s) <input id="cut-speed" type="number" min="0.001" max="100000" step="any" value="10"></label>
+          <label>Power (%) <input id="cut-power" type="number" min="0" max="100" step="any" value="80"></label>
+          <label class="check"><input id="air-assist" type="checkbox" checked> Air assist</label>
+        </div>
+        <label>Machine homing corner
+          <select id="machine-origin">
+            <option value="top-left">Top-left</option>
+            <option value="top-right" selected>Top-right</option>
+            <option value="bottom-left">Bottom-left</option>
+            <option value="bottom-right">Bottom-right</option>
+          </select>
+        </label>
+        <p class="hint">Air assist does not control exhaust ventilation.</p>
+      </section>
+    </aside>
+    <section class="panel preview-panel">
+      <div class="section-heading">
+        <h2>Sheet preview</h2>
+        <div class="panel-actions">
+          <span id="sheet-size" class="badge"></span>
+          <button id="save" type="button" disabled>Save DXF</button>
+          <button id="save-rd" type="button" disabled aria-describedby="rd-note">Save RD</button>
+        </div>
+      </div>
+      <div class="drawing">
+        <svg id="sheet-preview" role="img" aria-label="Sheet and nested part outlines" preserveAspectRatio="xMidYMid meet"></svg>
+      </div>
+      <p id="status" role="status">Add DXF files to get started.</p>
+      <ul id="unplaced" class="errors" hidden></ul>
+      <p class="hint">DXF contains only placed outlines, including holes. The workspace boundary is a preview guide.</p>
+      <p class="hint" id="rd-note">RD export is experimental for RDC6442S. Check placement with the beam disabled before cutting.</p>
+    </section>
+  </main>
+</body>
+</html>
